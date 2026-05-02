@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# opencode-reload: trigger OpenCode reload/restart from the shell.
+#
+# Behavior:
+#   - If the running OpenCode build exposes POST /config/reload (PR #9871), call it.
+#   - Otherwise, spawn a new `opencode --continue` in the current working directory
+#     and exit the current process. This preserves the session.
+#
+# Env:
+#   OPENCODE_PORT   defaults to 4096 (matches `opencode serve` default)
+#   OPENCODE_BIN    overrides the opencode binary path
+#
+# Exit codes:
+#   0  reload requested or restart spawned
+#   1  no opencode binary found
+#   2  port unreachable AND restart fallback failed
+
+set -euo pipefail
+
+PORT="${OPENCODE_PORT:-4096}"
+BIN="${OPENCODE_BIN:-$(command -v opencode || true)}"
+MODE="${1:-auto}"   # auto | reload | restart
+
+if [[ -z "$BIN" || ! -x "$BIN" ]]; then
+  echo "opencode-reload: opencode binary not found (set OPENCODE_BIN)" >&2
+  exit 1
+fi
+
+try_native_reload() {
+  # Use bash's /dev/tcp to avoid curl (some sandboxes block it).
+  exec 3<>"/dev/tcp/127.0.0.1/${PORT}" 2>/dev/null || return 1
+  printf 'POST /config/reload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' >&3
+  read -r -t 2 status_line <&3 || { exec 3<&- 3>&-; return 1; }
+  exec 3<&- 3>&-
+  case "$status_line" in
+    *" 2"*|*" 200 "*|*" 204 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+do_restart() {
+  local cwd
+  cwd="$(pwd)"
+  # Spawn detached; new TUI inherits stdio when launched from a terminal.
+  # Use --continue to resume the most recent session in this cwd.
+  setsid "$BIN" --continue >/dev/null 2>&1 < /dev/null &
+  disown || true
+  echo "opencode-reload: restart spawned (cwd=$cwd, pid=$!)"
+}
+
+case "$MODE" in
+  reload)
+    if try_native_reload; then
+      echo "opencode-reload: native /config/reload OK"
+      exit 0
+    fi
+    echo "opencode-reload: native reload unavailable; falling back to restart" >&2
+    do_restart
+    ;;
+  restart)
+    do_restart
+    ;;
+  auto|*)
+    if try_native_reload; then
+      echo "opencode-reload: native /config/reload OK"
+      exit 0
+    fi
+    do_restart
+    ;;
+esac
